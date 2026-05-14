@@ -2,12 +2,33 @@
 <html>
   <head>
     <meta charset="UTF-8" />
-    <title>Hello World!</title>
-
+    <title>Electron LLM</title>
   </head>
   <body>
-    <h1>💖 Hello World!</h1>
-    <p>Welcome to your Electron application.</p>
+    <div id="app">
+      <!-- Sidebar: Model Manager -->
+      <aside id="sidebar">
+        <h2>Models</h2>
+        <div id="model-list"></div>
+      </aside>
+
+      <!-- Main: Chat Area -->
+      <main id="chat-area">
+        <div id="chat-header">
+          <span id="active-model-name">No model loaded</span>
+          <span id="model-status" class="status-badge">offline</span>
+        </div>
+        <div id="messages"></div>
+        <div id="input-area">
+          <label id="tools-label" title="Enable tool calling (calculator, file reader, web fetch, etc.)">
+            <input type="checkbox" id="tools-toggle" />
+            Tools
+          </label>
+          <textarea id="prompt-input" placeholder="Type a message..." rows="2" disabled></textarea>
+          <button id="send-btn" disabled>Send</button>
+        </div>
+      </main>
+    </div>
     <script type="module" src="/src/renderer.ts"></script>
   </body>
 </html>

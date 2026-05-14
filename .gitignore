@@ -90,3 +90,6 @@ typings/
 
 # Electron-Forge
 out/
+
+# llama.cpp build output
+vendor/llama.cpp/build/
