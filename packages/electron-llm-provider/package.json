@@ -1,0 +1,42 @@
+{
+  "name": "electron-llm-provider",
+  "version": "0.1.0",
+  "description": "Vercel AI SDK provider for running local LLMs in Electron via llama.cpp",
+  "type": "module",
+  "main": "dist/index.js",
+  "types": "dist/index.d.ts",
+  "exports": {
+    ".": {
+      "types": "./dist/index.d.ts",
+      "import": "./dist/index.js",
+      "default": "./dist/index.js"
+    }
+  },
+  "files": [
+    "dist",
+    "README.md"
+  ],
+  "scripts": {
+    "build": "tsc",
+    "dev": "tsc --watch"
+  },
+  "keywords": [
+    "electron",
+    "llm",
+    "ai-sdk",
+    "llama.cpp",
+    "local-llm",
+    "vercel-ai"
+  ],
+  "license": "MIT",
+  "peerDependencies": {
+    "ai": ">=4.0.0",
+    "electron": ">=28.0.0"
+  },
+  "dependencies": {
+    "@ai-sdk/openai-compatible": "^2.0.0"
+  },
+  "devDependencies": {
+    "typescript": "~5.5.0"
+  }
+}

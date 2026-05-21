@@ -1,10 +1,13 @@
 import { app, BrowserWindow, ipcMain } from 'electron';
 import path from 'node:path';
+import { streamText, generateText, tool, stepCountIs } from 'ai';
+import { z } from 'zod';
 import fs from 'node:fs';
-import https from 'node:https';
-import http from 'node:http';
-import { ChildProcess, spawn } from 'node:child_process';
 import started from 'electron-squirrel-startup';
+import {
+  createElectronLLMProvider,
+  type ModelDefinition,
+} from 'electron-llm-provider';
 
 if (started) {
   app.quit();
@@ -14,28 +17,10 @@ function log(...args: any[]) {
   console.log('[main]', ...args);
 }
 
-// ---- Llama server management ----
-let llamaServerProcess: ChildProcess | null = null;
-let currentModelId: string | null = null;
-const LLAMA_PORT = 18080;
+// ---- Provider setup ----
+let llmProvider: ReturnType<typeof createElectronLLMProvider>;
 
-function getLlamaServerBin(): string {
-  // In dev, use the vendor build
-  const devPath = path.join(app.getAppPath(), 'vendor', 'llama.cpp', 'build', 'bin', 'llama-server');
-  if (fs.existsSync(devPath)) return devPath;
-  // Fallback: check if it's on PATH
-  return 'llama-server';
-}
-
-function getModelsDir(): string {
-  const dir = path.join(app.getPath('userData'), 'models');
-  if (!fs.existsSync(dir)) {
-    fs.mkdirSync(dir, { recursive: true });
-  }
-  return dir;
-}
-
-const AVAILABLE_MODELS = [
+const AVAILABLE_MODELS: ModelDefinition[] = [
   {
     id: 'gemma-4-e2b',
     name: 'Gemma 4 E2B Instruct (Q4_K_M)',
@@ -80,324 +65,23 @@ const AVAILABLE_MODELS = [
   },
 ];
 
-// Built-in tools for the model
-const TOOLS = [
-  {
-    type: 'function',
-    function: {
-      name: 'getCurrentDateTime',
-      description: 'Get the current date and time',
-      parameters: { type: 'object', properties: {}, required: [] },
-    },
-  },
-  {
-    type: 'function',
-    function: {
-      name: 'calculate',
-      description: 'Evaluate a math expression. Supports +, -, *, /, **, %, Math.sqrt, etc.',
-      parameters: {
-        type: 'object',
-        properties: { expression: { type: 'string', description: 'The math expression' } },
-        required: ['expression'],
-      },
-    },
-  },
-  {
-    type: 'function',
-    function: {
-      name: 'readFile',
-      description: 'Read the contents of a file at the given absolute path.',
-      parameters: {
-        type: 'object',
-        properties: { filePath: { type: 'string', description: 'Absolute path to the file' } },
-        required: ['filePath'],
-      },
-    },
-  },
-  {
-    type: 'function',
-    function: {
-      name: 'listDirectory',
-      description: 'List files and directories at the given absolute path.',
-      parameters: {
-        type: 'object',
-        properties: { dirPath: { type: 'string', description: 'Absolute path to the directory' } },
-        required: ['dirPath'],
-      },
-    },
-  },
-];
+// ---- Conversation state ----
+let conversationMessages: Array<{ role: 'user' | 'assistant' | 'system'; content: string }> = [];
 
-function executeToolCall(name: string, args: any): string {
-  log('[tool]', name, JSON.stringify(args));
-  switch (name) {
-    case 'getCurrentDateTime': {
-      const result = new Date().toLocaleString();
-      log('[tool result]', result);
-      return result;
-    }
-    case 'calculate': {
-      try {
-        const result = new Function(`"use strict"; return (${args.expression})`)();
-        log('[tool result]', result);
-        return String(result);
-      } catch {
-        return 'Error: could not evaluate expression';
-      }
-    }
-    case 'readFile': {
-      try {
-        const content = fs.readFileSync(args.filePath, 'utf-8');
-        return content.length > 4000 ? content.slice(0, 4000) + '\n... (truncated)' : content;
-      } catch (err: any) {
-        return `Error: ${err.message}`;
-      }
-    }
-    case 'listDirectory': {
-      try {
-        const entries = fs.readdirSync(args.dirPath, { withFileTypes: true });
-        return entries.map((e) => `${e.isDirectory() ? '[dir]' : '[file]'} ${e.name}`).join('\n');
-      } catch (err: any) {
-        return `Error: ${err.message}`;
-      }
-    }
-    default:
-      return `Unknown tool: ${name}`;
-  }
-}
-
-// ---- Llama server lifecycle ----
-async function startLlamaServer(modelPath: string): Promise<void> {
-  await stopLlamaServer();
-
-  const bin = getLlamaServerBin();
-  log('Starting llama-server:', bin);
-  log('Model:', modelPath);
-
-  return new Promise((resolve, reject) => {
-    const proc = spawn(bin, [
-      '-m', modelPath,
-      '--port', String(LLAMA_PORT),
-      '-ngl', '999', // offload all layers to GPU (Metal)
-      '-c', '4096',
-      '--no-mmap',
-      '--jinja',     // enable Jinja chat templates for proper tool call handling
-    ]);
-
-    llamaServerProcess = proc;
-
-    proc.stdout?.on('data', (data: Buffer) => {
-      const text = data.toString();
-      log('[llama-server stdout]', text.trim());
-    });
-
-    proc.stderr?.on('data', (data: Buffer) => {
-      const text = data.toString();
-      log('[llama-server stderr]', text.trim());
-      // llama-server logs "listening on port" to stderr when ready
-      if (text.includes('listening') || text.includes('server is listening')) {
-        resolve();
-      }
-    });
-
-    proc.on('error', (err) => {
-      log('[llama-server error]', err.message);
-      reject(err);
-    });
-
-    proc.on('exit', (code) => {
-      log('[llama-server exit]', code);
-      llamaServerProcess = null;
-    });
-
-    // Timeout: if server doesn't start in 120s, reject
-    setTimeout(() => {
-      if (llamaServerProcess === proc) {
-        reject(new Error('llama-server startup timed out'));
-      }
-    }, 120000);
-  });
-}
-
-async function stopLlamaServer(): Promise<void> {
-  if (llamaServerProcess) {
-    log('Stopping llama-server...');
-    llamaServerProcess.kill('SIGTERM');
-    llamaServerProcess = null;
-    // Give it a moment to shut down
-    await new Promise((r) => setTimeout(r, 500));
-  }
-}
-
-// ---- OpenAI-compatible API calls to llama-server ----
-async function chatCompletion(
-  messages: Array<{ role: string; content?: string; tool_call_id?: string; tool_calls?: any[] }>,
-  useTools: boolean,
-  onChunk: (text: string) => void,
-  onToolCall: (name: string, args: any) => void,
-  signal: AbortSignal,
-): Promise<string> {
-  const body: any = {
-    model: 'local',
-    messages,
-    max_tokens: 1024,
-    temperature: 0.7,
-    stream: true,
-  };
-
-  if (useTools && TOOLS.length > 0) {
-    body.tools = TOOLS;
-  }
-
-  log('Sending chat completion, messages:', messages.length, 'useTools:', useTools);
-
-  const response = await fetch(`http://127.0.0.1:${LLAMA_PORT}/v1/chat/completions`, {
-    method: 'POST',
-    headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify(body),
-    signal,
-  });
-
-  if (!response.ok) {
-    const errText = await response.text();
-    throw new Error(`llama-server error ${response.status}: ${errText}`);
-  }
-
-  const reader = response.body?.getReader();
-  if (!reader) throw new Error('No response body');
-
-  const decoder = new TextDecoder();
-  let fullText = '';
-  let toolCalls: Array<{ id: string; name: string; arguments: string }> = [];
-
-  while (true) {
-    const { done, value } = await reader.read();
-    if (done) break;
-
-    const chunk = decoder.decode(value, { stream: true });
-    const lines = chunk.split('\n');
-
-    for (const line of lines) {
-      if (!line.startsWith('data: ')) continue;
-      const data = line.slice(6).trim();
-      if (data === '[DONE]') continue;
-
-      try {
-        const parsed = JSON.parse(data);
-        const delta = parsed.choices?.[0]?.delta;
-        if (!delta) continue;
-
-        // Text content
-        if (delta.content) {
-          fullText += delta.content;
-          onChunk(delta.content);
-        }
-
-        // Tool calls (streamed incrementally)
-        if (delta.tool_calls) {
-          for (const tc of delta.tool_calls) {
-            const idx = tc.index ?? 0;
-            if (!toolCalls[idx]) {
-              toolCalls[idx] = { id: tc.id || `call_${idx}`, name: '', arguments: '' };
-            }
-            if (tc.function?.name) toolCalls[idx].name += tc.function.name;
-            if (tc.function?.arguments) toolCalls[idx].arguments += tc.function.arguments;
-          }
-        }
-      } catch {
-        // skip malformed JSON lines
-      }
-    }
-  }
-
-  // If the model made tool calls, execute them and continue
-  if (toolCalls.length > 0 && toolCalls[0].name) {
-    // Add assistant message with tool calls
-    const assistantMsg: any = { role: 'assistant', content: fullText || null, tool_calls: [] };
-    for (const tc of toolCalls) {
-      assistantMsg.tool_calls.push({
-        id: tc.id,
-        type: 'function',
-        function: { name: tc.name, arguments: tc.arguments },
-      });
-    }
-    messages.push(assistantMsg);
-
-    // Execute each tool and add results
-    for (const tc of toolCalls) {
-      let args: any = {};
-      try { args = JSON.parse(tc.arguments); } catch {}
-      onToolCall(tc.name, args);
-      const result = executeToolCall(tc.name, args);
-      messages.push({ role: 'tool', content: result, tool_call_id: tc.id });
-    }
-
-    // Continue the conversation with tool results (non-recursive, one round)
-    const followUp = await chatCompletionSimple(messages, signal);
-    if (followUp) {
-      onChunk(followUp);
-      fullText += followUp;
-    }
-  }
-
-  return fullText;
-}
-
-// Simple non-streaming follow-up after tool calls
-async function chatCompletionSimple(
-  messages: Array<{ role: string; content?: string; tool_call_id?: string; tool_calls?: any[] }>,
-  signal: AbortSignal,
-): Promise<string> {
-  log('Follow-up completion after tool calls');
-  const body = {
-    model: 'local',
-    messages,
-    max_tokens: 1024,
-    temperature: 0.7,
-    stream: false,
-  };
-
-  const response = await fetch(`http://127.0.0.1:${LLAMA_PORT}/v1/chat/completions`, {
-    method: 'POST',
-    headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify(body),
-    signal,
-  });
-
-  if (!response.ok) {
-    const errText = await response.text();
-    throw new Error(`llama-server error ${response.status}: ${errText}`);
-  }
-
-  const result = await response.json() as any;
-  return result.choices?.[0]?.message?.content || '';
-}
-
-// ---- Download helpers ----
-const activeDownloads = new Map<string, http.ClientRequest>();
-
-function followRedirects(url: string, callback: (res: http.IncomingMessage) => void) {
-  const proto = url.startsWith('https') ? https : http;
-  proto.get(url, (res) => {
-    if (res.statusCode && res.statusCode >= 300 && res.statusCode < 400 && res.headers.location) {
-      followRedirects(res.headers.location, callback);
-    } else {
-      callback(res);
-    }
-  });
+function resetConversation() {
+  conversationMessages = [
+    { role: 'system', content: 'You are a helpful assistant. Answer the user directly and concisely. Do NOT explain your reasoning or thought process. Do NOT describe what tools you are calling or why. Just answer the question using the tool results.' },
+  ];
 }
 
 // ---- IPC Handlers ----
 let activeAbort: AbortController | null = null;
-// Conversation history per session
-let conversationMessages: Array<{ role: string; content?: string; tool_call_id?: string; tool_calls?: any[] }> = [];
 
 function setupIpcHandlers() {
   ipcMain.handle('get-available-models', () => {
-    const modelsDir = getModelsDir();
     return AVAILABLE_MODELS.map((m) => ({
       ...m,
-      downloaded: fs.existsSync(path.join(modelsDir, m.filename)),
+      downloaded: llmProvider.isDownloaded(m),
     }));
   });
 
@@ -405,96 +89,34 @@ function setupIpcHandlers() {
     const model = AVAILABLE_MODELS.find((m) => m.id === modelId);
     if (!model) return { error: 'Model not found' };
 
-    const modelsDir = getModelsDir();
-    const destPath = path.join(modelsDir, model.filename);
-
-    if (fs.existsSync(destPath)) {
+    if (llmProvider.isDownloaded(model)) {
       return { success: true, alreadyDownloaded: true };
     }
 
-    const tmpPath = destPath + '.tmp';
-    const fileStream = fs.createWriteStream(tmpPath);
-
-    return new Promise((resolve) => {
-      followRedirects(model.url, (res) => {
-        if (!res.statusCode || res.statusCode >= 400) {
-          fileStream.close();
-          if (fs.existsSync(tmpPath)) fs.unlinkSync(tmpPath);
-          resolve({ error: `HTTP ${res.statusCode}` });
-          return;
-        }
-
-        const totalBytes = parseInt(res.headers['content-length'] || '0', 10);
-        let downloadedBytes = 0;
-
-        res.on('data', (chunk: Buffer) => {
-          downloadedBytes += chunk.length;
-          const sender = event.sender;
-          if (!sender.isDestroyed()) {
-            sender.send('download-progress', {
-              modelId,
-              downloaded: downloadedBytes,
-              total: totalBytes,
-              percent: totalBytes > 0 ? Math.round((downloadedBytes / totalBytes) * 100) : 0,
-            });
-          }
-        });
-
-        res.pipe(fileStream);
-
-        fileStream.on('finish', () => {
-          fileStream.close();
-          fs.renameSync(tmpPath, destPath);
-          resolve({ success: true });
-        });
-
-        fileStream.on('error', (err) => {
-          fileStream.close();
-          if (fs.existsSync(tmpPath)) fs.unlinkSync(tmpPath);
-          resolve({ error: err.message });
-        });
-      });
-    });
-  });
-
-  ipcMain.handle('cancel-download', (_event, modelId: string) => {
-    const req = activeDownloads.get(modelId);
-    if (req) {
-      req.destroy();
-      activeDownloads.delete(modelId);
-    }
-    const model = AVAILABLE_MODELS.find((m) => m.id === modelId);
-    if (model) {
-      const tmpPath = path.join(getModelsDir(), model.filename + '.tmp');
-      if (fs.existsSync(tmpPath)) fs.unlinkSync(tmpPath);
-    }
+    return llmProvider.downloadModel(model, (progress) => {
+      const sender = event.sender;
+      if (!sender.isDestroyed()) {
+        sender.send('download-progress', progress);
+      }
+    }).then(() => ({ success: true })).catch((err) => ({ error: err.message }));
   });
 
   ipcMain.handle('delete-model', (_event, modelId: string) => {
     const model = AVAILABLE_MODELS.find((m) => m.id === modelId);
     if (!model) return { error: 'Model not found' };
-    const filePath = path.join(getModelsDir(), model.filename);
-    if (fs.existsSync(filePath)) fs.unlinkSync(filePath);
+    llmProvider.deleteModel(model);
     return { success: true };
   });
 
-  // ---- LLM session management ----
   ipcMain.handle('load-model', async (_event, modelId: string) => {
     log('load-model requested:', modelId);
     const model = AVAILABLE_MODELS.find((m) => m.id === modelId);
     if (!model) return { error: 'Model not found' };
 
-    const modelPath = path.join(getModelsDir(), model.filename);
-    log('Model path:', modelPath);
-    if (!fs.existsSync(modelPath)) return { error: 'Model file not found. Download it first.' };
-
     try {
-      await startLlamaServer(modelPath);
-      currentModelId = modelId;
-      conversationMessages = [
-        { role: 'system', content: 'You are a helpful assistant. Answer the user\'s questions directly and concisely.' },
-      ];
-      log('Model loaded and server ready:', model.name);
+      await llmProvider.loadModel(model);
+      resetConversation();
+      log('Model loaded:', model.name);
       return { success: true };
     } catch (err: any) {
       log('load-model error:', err);
@@ -503,15 +125,14 @@ function setupIpcHandlers() {
   });
 
   ipcMain.handle('unload-model', async () => {
-    await stopLlamaServer();
-    currentModelId = null;
+    await llmProvider.unloadModel();
     conversationMessages = [];
     return { success: true };
   });
 
   ipcMain.handle('send-prompt', async (event, text: string, useTools: boolean) => {
     log('send-prompt:', JSON.stringify(text), 'useTools:', useTools);
-    if (!llamaServerProcess) return { error: 'No model loaded' };
+    if (!llmProvider.currentModelId()) return { error: 'No model loaded' };
 
     const sender = event.sender;
     activeAbort = new AbortController();
@@ -520,31 +141,130 @@ function setupIpcHandlers() {
     conversationMessages.push({ role: 'user', content: text });
 
     try {
-      const response = await chatCompletion(
-        conversationMessages,
-        useTools,
-        (chunk) => {
-          if (!sender.isDestroyed()) {
-            sender.send('llm-text-chunk', chunk);
+      const tools = useTools ? {
+        getCurrentDateTime: tool({
+          description: 'Get the current date and time',
+          parameters: z.object({}),
+          execute: async () => {
+            log('[tool] getCurrentDateTime');
+            const result = new Date().toLocaleString();
+            if (!sender.isDestroyed()) sender.send('llm-tool-call', { name: 'getCurrentDateTime', params: {} });
+            return result;
+          },
+        }),
+        calculate: tool({
+          description: 'Evaluate a math expression',
+          parameters: z.object({ expression: z.string().describe('The math expression') }),
+          execute: async ({ expression }) => {
+            log('[tool] calculate:', expression);
+            if (!sender.isDestroyed()) sender.send('llm-tool-call', { name: 'calculate', params: { expression } });
+            try {
+              return String(new Function(`"use strict"; return (${expression})`)());
+            } catch {
+              return 'Error: could not evaluate';
+            }
+          },
+        }),
+        readFile: tool({
+          description: 'Read file contents at an absolute path',
+          parameters: z.object({ filePath: z.string().describe('Absolute path') }),
+          execute: async ({ filePath }) => {
+            log('[tool] readFile:', filePath);
+            if (!sender.isDestroyed()) sender.send('llm-tool-call', { name: 'readFile', params: { filePath } });
+            try {
+              const content = fs.readFileSync(filePath, 'utf-8');
+              return content.length > 4000 ? content.slice(0, 4000) + '\n...(truncated)' : content;
+            } catch (err: any) {
+              return `Error: ${err.message}`;
+            }
+          },
+        }),
+        listDirectory: tool({
+          description: 'List files and directories at an absolute path',
+          parameters: z.object({ dirPath: z.string().describe('Absolute path') }),
+          execute: async ({ dirPath }) => {
+            log('[tool] listDirectory:', dirPath);
+            if (!sender.isDestroyed()) sender.send('llm-tool-call', { name: 'listDirectory', params: { dirPath } });
+            try {
+              const entries = fs.readdirSync(dirPath, { withFileTypes: true });
+              return entries.map((e) => `${e.isDirectory() ? '[dir]' : '[file]'} ${e.name}`).join('\n');
+            } catch (err: any) {
+              return `Error: ${err.message}`;
+            }
+          },
+        }),
+        getWeather: tool({
+          description: 'Get the current weather for a city. Returns temperature, conditions, humidity, and wind.',
+          parameters: z.object({
+            city: z.string().describe('City name, e.g. "London" or "New York"'),
+          }),
+          execute: async ({ city }) => {
+            log('[tool] getWeather:', city);
+            if (!sender.isDestroyed()) sender.send('llm-tool-call', { name: 'getWeather', params: { city } });
+            try {
+              const url = `https://wttr.in/${encodeURIComponent(city)}?format=j1`;
+              const res = await fetch(url);
+              if (!res.ok) return `Error: weather service returned ${res.status}`;
+              const data = await res.json() as any;
+              const current = data.current_condition?.[0];
+              if (!current) return 'Error: no weather data available';
+              return JSON.stringify({
+                city,
+                temperature_c: current.temp_C,
+                temperature_f: current.temp_F,
+                condition: current.weatherDesc?.[0]?.value,
+                humidity: current.humidity + '%',
+                wind_kmph: current.windspeedKmph,
+                wind_dir: current.winddir16Point,
+                feels_like_c: current.FeelsLikeC,
+              });
+            } catch (err: any) {
+              return `Error: ${err.message}`;
+            }
+          },
+        }),
+      } : undefined;
+
+      const systemMsg = conversationMessages.find((m) => m.role === 'system');
+      const chatMessages = conversationMessages.filter((m) => m.role !== 'system');
+
+      const result = await generateText({
+        model: llmProvider.chatModel(),
+        system: systemMsg?.content,
+        messages: chatMessages,
+        tools,
+        maxTokens: 1024,
+        abortSignal: activeAbort.signal,
+        stopWhen: stepCountIs(5),
+      });
+
+      log('[generateText] steps:', result.steps.length);
+      for (const [i, step] of result.steps.entries()) {
+        log(`[step ${i}] finishReason:`, step.finishReason, 'text:', JSON.stringify(step.text)?.slice(0, 200));
+        if (step.toolCalls?.length) {
+          for (const tc of step.toolCalls) {
+            log(`[step ${i}] toolCall:`, tc.toolName, JSON.stringify(tc.args));
           }
-        },
-        (name, args) => {
-          log('[function call]', name, JSON.stringify(args));
-          if (!sender.isDestroyed()) {
-            sender.send('llm-tool-call', { name, params: args });
+        }
+        if (step.toolResults?.length) {
+          for (const tr of step.toolResults) {
+            log(`[step ${i}] toolResult:`, tr.toolName, JSON.stringify(tr.result)?.slice(0, 200));
           }
-        },
-        activeAbort.signal,
-      );
+        }
+      }
+
+      const fullText = result.text;
+      if (fullText && !sender.isDestroyed()) {
+        sender.send('llm-text-chunk', fullText);
+      }
 
       const elapsed = ((Date.now() - startTime) / 1000).toFixed(1);
-      log(`Prompt complete in ${elapsed}s, response length: ${response.length}`);
+      log(`Prompt complete in ${elapsed}s, response length: ${fullText.length}`);
 
-      // Add assistant response to conversation history
-      conversationMessages.push({ role: 'assistant', content: response });
+      conversationMessages.push({ role: 'assistant', content: fullText || '(tool call completed)' });
 
       activeAbort = null;
-      return { success: true, response };
+      return { success: true, response: fullText };
     } catch (err: any) {
       const elapsed = ((Date.now() - startTime) / 1000).toFixed(1);
       log(`Prompt error after ${elapsed}s:`, err.name, err.message);
@@ -563,9 +283,7 @@ function setupIpcHandlers() {
     }
   });
 
-  ipcMain.handle('get-loaded-model', () => {
-    return currentModelId;
-  });
+  ipcMain.handle('get-loaded-model', () => llmProvider.currentModelId());
 }
 
 const createWindow = () => {
@@ -587,6 +305,14 @@ const createWindow = () => {
 };
 
 app.on('ready', async () => {
+  llmProvider = createElectronLLMProvider({
+    modelsDir: path.join(app.getPath('userData'), 'models'),
+    server: {
+      serverBinary: path.join(app.getAppPath(), 'vendor', 'llama.cpp', 'build', 'bin', 'llama-server'),
+    },
+    log,
+  });
+
   setupIpcHandlers();
   createWindow();
 });
@@ -604,5 +330,5 @@ app.on('activate', () => {
 });
 
 app.on('before-quit', async () => {
-  await stopLlamaServer();
+  await llmProvider?.dispose();
 });
